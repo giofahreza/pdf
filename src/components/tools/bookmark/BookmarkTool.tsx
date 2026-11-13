@@ -1,13 +1,14 @@
 'use client';
 
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { useTranslations } from 'next-intl';
+import { useTranslations, useLocale } from 'next-intl';
+import { moveBookmarkNodes } from '@/lib/pdf/bookmark-tree';
 import { FileUploader } from '../FileUploader';
 import { ProcessingProgress, ProcessingStatus } from '../ProcessingProgress';
 import { DownloadButton } from '../DownloadButton';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
-import { processBookmarks, BookmarkItem, BookmarkOptions } from '@/lib/pdf/processors/bookmark';
+import { processBookmarks, parseBookmarkDestination, BookmarkItem, BookmarkOptions } from '@/lib/pdf/processors/bookmark';
 import type { ProcessOutput } from '@/types/pdf';
 
 // Store pdfjs module reference
@@ -36,6 +37,7 @@ interface BookmarkNode {
   id: string;
   title: string;
   pageNumber: number;
+  destination?: BookmarkItem['destination'];
   children: BookmarkNode[];
   color?: string;
   style?: 'bold' | 'italic' | 'bold-italic';
@@ -47,6 +49,7 @@ interface BookmarkNode {
  * Provides a visual interface for editing PDF bookmarks with PDF preview
  */
 export function BookmarkTool({ className = '' }: BookmarkToolProps) {
+  const isZh = useLocale().startsWith('zh');
   const t = useTranslations('common');
   const tTools = useTranslations('tools');
 
@@ -58,8 +61,11 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
 
   // Bookmark state
   const [bookmarks, setBookmarks] = useState<BookmarkNode[]>([]);
+  const [bookmarksCleared, setBookmarksCleared] = useState(false);
   const [selectedBookmarkId, setSelectedBookmarkId] = useState<string | null>(null);
   const [editingBookmark, setEditingBookmark] = useState<BookmarkNode | null>(null);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  const lastCheckedIdRef = useRef<string | null>(null);
 
   // Processing state
   const [status, setStatus] = useState<ProcessingStatus>('idle');
@@ -69,6 +75,12 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
 
   // UI state
   const [isExtractingBookmarks, setIsExtractingBookmarks] = useState(false);
+  const [draggedNodeId, setDraggedNodeId] = useState<string | null>(null);
+  const draggedIdsRef = useRef<Set<string>>(new Set());
+  const dragSourceRef = useRef<string | null>(null);
+  const dropTargetRef = useRef<{ id: string; position: 'before' | 'after' | 'inside' } | null>(null);
+  const [dragOverNodeId, setDragOverNodeId] = useState<string | null>(null);
+  const [dropPosition, setDropPosition] = useState<'before' | 'after' | 'inside' | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cancelledRef = useRef(false);
@@ -85,7 +97,7 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
       setTotalPages(doc.numPages);
       setCurrentPage(1);
 
-      // Extract existing bookmarks
+      // Extract existing bookmarks automatically on load
       setIsExtractingBookmarks(true);
       try {
         const outline = await doc.getOutline();
@@ -104,6 +116,32 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
     }
   }, []);
 
+  // Manually extract bookmarks from the current PDF
+  const handleExtractBookmarks = useCallback(async () => {
+    if (!pdfDoc) return;
+
+    if (bookmarks.length > 0) {
+      if (!confirm(tTools('bookmark.replaceConfirm') || 'This will replace current bookmarks. Continue?')) {
+        return;
+      }
+    }
+
+    setIsExtractingBookmarks(true);
+    try {
+      const outline = await pdfDoc.getOutline();
+      if (outline && outline.length > 0) {
+        const extracted = await parseOutline(outline, pdfDoc);
+        setBookmarks(extracted);
+      } else {
+        alert(tTools('bookmark.noBookmarksFound') || 'No bookmarks found in this PDF.');
+      }
+    } catch (err) {
+      console.warn('Failed to extract bookmarks:', err);
+      alert(tTools('bookmark.failedExtract') || 'Failed to extract bookmarks.');
+    }
+    setIsExtractingBookmarks(false);
+  }, [pdfDoc, bookmarks, tTools]);
+
   // Parse PDF outline to bookmark nodes
   const parseOutline = async (
     outline: any[], // PDF.js outline structure
@@ -113,6 +151,7 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
 
     for (const item of outline) {
       let pageNumber = 1;
+      let destination: BookmarkItem['destination'];
 
       // Get destination page
       if (item.dest) {
@@ -120,21 +159,43 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
           const dest = typeof item.dest === 'string'
             ? await doc.getDestination(item.dest)
             : item.dest;
-          if (dest && dest[0]) {
-            const pageRef = dest[0];
-            const pageIndex = await doc.getPageIndex(pageRef);
-            pageNumber = pageIndex + 1;
+          if (dest && dest[0] !== undefined && dest[0] !== null) {
+            const pageIndex = typeof dest[0] === 'number'
+              ? dest[0]
+              : await doc.getPageIndex(dest[0]);
+            if (Number.isInteger(pageIndex) && pageIndex >= 0 && pageIndex < doc.numPages) {
+              pageNumber = pageIndex + 1;
+              destination = parseBookmarkDestination({ type: dest[1]?.name, args: dest.slice(2) });
+            }
           }
         } catch (e) {
           console.warn('Failed to get destination for bookmark:', item.title);
         }
       }
 
+      // Handle style
+      let style: 'bold' | 'italic' | 'bold-italic' | undefined = undefined;
+      if (item.bold && item.italic) style = 'bold-italic';
+      else if (item.bold) style = 'bold';
+      else if (item.italic) style = 'italic';
+
+      // Handle color (pdfjs color is [r, g, b] 0-255)
+      let color: string | undefined = undefined;
+      if (item.color && item.color.length === 3) {
+        const r = item.color[0].toString(16).padStart(2, '0');
+        const g = item.color[1].toString(16).padStart(2, '0');
+        const b = item.color[2].toString(16).padStart(2, '0');
+        color = `#${r}${g}${b}`;
+      }
+
       const node: BookmarkNode = {
         id: `bm-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
         title: item.title || 'Untitled',
         pageNumber,
+        destination,
         children: [],
+        color,
+        style,
         isExpanded: true,
       };
 
@@ -191,14 +252,24 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
       setError(null);
       setResult(null);
       setBookmarks([]);
+      setCheckedIds(new Set());
+      lastCheckedIdRef.current = null;
+      setSelectedBookmarkId(null);
+      setEditingBookmark(null);
+      setBookmarksCleared(false);
       loadPdf(files[0]);
     }
   }, [loadPdf]);
 
   const handleClearFile = useCallback(() => {
+    setCheckedIds(new Set());
+    lastCheckedIdRef.current = null;
+    setSelectedBookmarkId(null);
+    setEditingBookmark(null);
     setFile(null);
     setPdfDoc(null);
     setBookmarks([]);
+    setBookmarksCleared(false);
     setResult(null);
     setError(null);
     setStatus('idle');
@@ -258,19 +329,106 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
         .map(node => ({ ...node, children: removeFrom(node.children) }));
     };
 
-    setBookmarks(prev => removeFrom(prev));
+    const remaining = removeFrom(bookmarks);
+    setBookmarks(remaining);
+    if (remaining.length === 0) {
+      setBookmarksCleared(true);
+    }
     if (selectedBookmarkId === id) {
       setSelectedBookmarkId(null);
     }
     setResult(null);
-  }, [selectedBookmarkId]);
+  }, [bookmarks, selectedBookmarkId]);
+
+  const handleRemoveAllBookmarks = useCallback(() => {
+    if (bookmarks.length === 0) return;
+    const confirmed = confirm(
+      tTools('bookmark.removeAllConfirm') ||
+        'Remove all bookmarks? You can still save to download a PDF with no bookmarks.'
+    );
+    if (!confirmed) return;
+
+    setBookmarks([]);
+    setSelectedBookmarkId(null);
+    setEditingBookmark(null);
+    setCheckedIds(new Set());
+    setResult(null);
+    setBookmarksCleared(true);
+  }, [bookmarks.length, tTools]);
+
+  const countChecked = (nodes: BookmarkNode[]): number =>
+    nodes.reduce(
+      (count, node) => count + (checkedIds.has(node.id) ? 1 : 0) + countChecked(node.children),
+      0
+    );
+  const checkedCount = countChecked(bookmarks);
+
+  // Shift+click checks or unchecks every visible bookmark between the last clicked one and this one
+  const handleToggleChecked = useCallback((id: string, extendRange: boolean) => {
+    const visibleIds: string[] = [];
+    const collectVisible = (nodes: BookmarkNode[]) => {
+      for (const node of nodes) {
+        visibleIds.push(node.id);
+        if (node.isExpanded) collectVisible(node.children);
+      }
+    };
+    collectVisible(bookmarks);
+
+    let idsToToggle = [id];
+    const anchorIndex = lastCheckedIdRef.current ? visibleIds.indexOf(lastCheckedIdRef.current) : -1;
+    const targetIndex = visibleIds.indexOf(id);
+    if (extendRange && anchorIndex !== -1 && targetIndex !== -1) {
+      const [start, end] = anchorIndex < targetIndex ? [anchorIndex, targetIndex] : [targetIndex, anchorIndex];
+      idsToToggle = visibleIds.slice(start, end + 1);
+    }
+
+    const shouldCheck = extendRange || !checkedIds.has(id);
+    const next = new Set(checkedIds);
+    idsToToggle.forEach(toggleId => (shouldCheck ? next.add(toggleId) : next.delete(toggleId)));
+    setCheckedIds(next);
+    lastCheckedIdRef.current = id;
+  }, [bookmarks, checkedIds]);
+
+  const handleRemoveSelectedBookmarks = useCallback(() => {
+    if (checkedCount === 0) return;
+    const confirmed = confirm(
+      tTools('bookmark.removeSelectedConfirm', { count: checkedCount }) ||
+        `Remove ${checkedCount} selected bookmark(s)? Their child bookmarks will also be removed.`
+    );
+    if (!confirmed) return;
+
+    const removeChecked = (nodes: BookmarkNode[]): BookmarkNode[] =>
+      nodes
+        .filter(node => !checkedIds.has(node.id))
+        .map(node => ({ ...node, children: removeChecked(node.children) }));
+
+    const remaining = removeChecked(bookmarks);
+    setBookmarks(remaining);
+    setCheckedIds(new Set());
+    setSelectedBookmarkId(null);
+    setEditingBookmark(null);
+    setResult(null);
+    if (remaining.length === 0) {
+      setBookmarksCleared(true);
+    }
+  }, [bookmarks, checkedIds, checkedCount, tTools]);
 
   // Update bookmark
   const handleUpdateBookmark = useCallback((updated: BookmarkNode) => {
+    // Ensure pageNumber is a valid number
+    const pageNum = typeof updated.pageNumber === 'string' ? 1 : (updated.pageNumber || 1);
+    const finalUpdate = { ...updated, pageNumber: pageNum };
+
     const updateIn = (nodes: BookmarkNode[]): BookmarkNode[] => {
       return nodes.map(node => {
-        if (node.id === updated.id) {
-          return { ...updated, children: node.children };
+        if (node.id === finalUpdate.id) {
+          return {
+            ...finalUpdate,
+            // A changed target page should start at its top, rather than reuse
+            // coordinates belonging to the old page.
+            destination: pageNum === node.pageNumber ? node.destination : undefined,
+            children: node.children,
+          };
         }
         return { ...node, children: updateIn(node.children) };
       });
@@ -295,19 +453,94 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
     setBookmarks(prev => toggleIn(prev));
   }, []);
 
+  // Sort bookmarks by page number recursively, with title natural sort as fallback
+  const handleSortBookmarks = useCallback(() => {
+    const sortNodes = (nodes: BookmarkNode[]): BookmarkNode[] => {
+      const sorted = [...nodes].sort((a, b) => {
+        if (a.pageNumber !== b.pageNumber) {
+          return a.pageNumber - b.pageNumber;
+        }
+        // Fallback to natural sort by title if on the same page
+        return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+      });
+      return sorted.map(node => ({
+        ...node,
+        children: sortNodes(node.children)
+      }));
+    };
+
+    setBookmarks(prev => sortNodes(prev));
+    setResult(null);
+  }, []);
+
+  // Drag and Drop handlers
+  const handleDragStart = (e: React.DragEvent, id: string) => {
+    dragSourceRef.current = id;
+    dropTargetRef.current = null;
+    setDraggedNodeId(id);
+    const moving = checkedIds.has(id) ? new Set(checkedIds) : new Set([id]);
+    draggedIdsRef.current = moving;
+    setCheckedIds(moving);
+    e.dataTransfer.setData('text/plain', id);
+    e.dataTransfer.effectAllowed = 'move';
+  };
+
+  const handleDragOver = (e: React.DragEvent, targetId: string) => {
+    e.preventDefault();
+    if (!dragSourceRef.current || dragSourceRef.current === targetId) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const mouseY = e.clientY - rect.top;
+    const height = rect.height;
+
+    const position = mouseY < height * 0.25 ? 'before' : mouseY > height * 0.75 ? 'after' : 'inside';
+    // Drag events can arrive before React flushes a continuous-event render.
+    dropTargetRef.current = { id: targetId, position };
+    setDropPosition(position);
+    setDragOverNodeId(targetId);
+  };
+
+  const handleDrop = (e: React.DragEvent, targetId: string) => {
+    e.preventDefault();
+    const drop = dropTargetRef.current;
+    if (dragSourceRef.current && dragSourceRef.current !== targetId && drop?.id === targetId) {
+      const moving = new Set(draggedIdsRef.current);
+      setBookmarks(prev => moveBookmarkNodes(prev, moving, targetId, drop.position));
+      setResult(null);
+    }
+    handleDragEnd();
+  };
+
+  const handleDragEnd = () => {
+    dragSourceRef.current = null;
+    dropTargetRef.current = null;
+    draggedIdsRef.current = new Set();
+    setDraggedNodeId(null);
+    setDragOverNodeId(null);
+    setDropPosition(null);
+  };
+
+  const handleMoveToRoot = () => {
+    setBookmarks(prev => moveBookmarkNodes(prev, checkedIds, null));
+    setResult(null);
+  };
+
   // Convert BookmarkNode[] to BookmarkItem[] for processor
   const convertToBookmarkItems = (nodes: BookmarkNode[]): BookmarkItem[] => {
     return nodes.map(node => ({
       id: node.id,
       title: node.title,
       pageNumber: node.pageNumber,
+      destination: node.destination,
+      color: node.color,
+      style: node.style,
       children: node.children.length > 0 ? convertToBookmarkItems(node.children) : undefined,
     }));
   };
 
   // Process and save bookmarks
   const handleProcess = useCallback(async () => {
-    if (!file || bookmarks.length === 0) return;
+    if (!file || (bookmarks.length === 0 && !bookmarksCleared)) return;
 
     cancelledRef.current = false;
     setStatus('processing');
@@ -342,24 +575,62 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
       setError(err instanceof Error ? err.message : 'An unexpected error occurred.');
       setStatus('error');
     }
-  }, [file, bookmarks]);
+  }, [file, bookmarks, bookmarksCleared]);
 
   const isProcessing = status === 'processing';
 
   // Render bookmark tree item
   const renderBookmarkItem = (bookmark: BookmarkNode, depth: number = 0) => {
-    const isSelected = selectedBookmarkId === bookmark.id;
+    const isSelected = checkedIds.has(bookmark.id);
     const isEditing = editingBookmark?.id === bookmark.id;
 
     return (
       <div key={bookmark.id} style={{ marginLeft: depth * 16 }}>
         <div
-          className={`flex items-center gap-2 p-2 rounded cursor-pointer transition-colors ${isSelected
-            ? 'bg-blue-100 border border-blue-300'
-            : 'hover:bg-gray-100'
-            }`}
-          onClick={() => handleBookmarkClick(bookmark)}
+          draggable={true}
+          onDragStart={(e) => handleDragStart(e, bookmark.id)}
+          onDragOver={(e) => handleDragOver(e, bookmark.id)}
+          onDrop={(e) => handleDrop(e, bookmark.id)}
+          onDragEnd={handleDragEnd}
+          className={`group flex items-center gap-2 p-2 rounded cursor-pointer transition-all border ${
+            isSelected ? 'bg-blue-100 border-blue-300' : 'border-transparent hover:bg-gray-50'
+          } ${
+            dragOverNodeId === bookmark.id && dropPosition === 'inside' ? 'bg-blue-50 border-blue-300 border-dashed' : ''
+          } ${
+            dragOverNodeId === bookmark.id && dropPosition === 'before' ? 'border-t-blue-500' : ''
+          } ${
+            dragOverNodeId === bookmark.id && dropPosition === 'after' ? 'border-b-blue-500' : ''
+          } ${
+            draggedNodeId && draggedIdsRef.current.has(bookmark.id) ? 'opacity-30' : ''
+          }`}
+          onClick={(e) => {
+            if (e.shiftKey || e.ctrlKey || e.metaKey) {
+              handleToggleChecked(bookmark.id, e.shiftKey);
+            } else {
+              setCheckedIds(new Set([bookmark.id]));
+              lastCheckedIdRef.current = bookmark.id;
+            }
+            handleBookmarkClick(bookmark);
+          }}
         >
+          <input
+            type="checkbox"
+            checked={checkedIds.has(bookmark.id)}
+            readOnly
+            onClick={(e) => { e.stopPropagation(); handleToggleChecked(bookmark.id, e.shiftKey); }}
+            className="flex-shrink-0 w-4 h-4 cursor-pointer accent-blue-600"
+            aria-label={tTools('bookmark.selectForRemoval', { title: bookmark.title }) || `Select ${bookmark.title}`}
+          />
+
+          {/* Drag Handle */}
+          <div className="flex-shrink-0 text-gray-400 cursor-grab active:cursor-grabbing">
+            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor">
+              <circle cx="9" cy="8" r="1.5" /><circle cx="15" cy="8" r="1.5" />
+              <circle cx="9" cy="12" r="1.5" /><circle cx="15" cy="12" r="1.5" />
+              <circle cx="9" cy="16" r="1.5" /><circle cx="15" cy="16" r="1.5" />
+            </svg>
+          </div>
+
           {/* Expand/collapse toggle */}
           {bookmark.children.length > 0 && (
             <button
@@ -373,28 +644,91 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
 
           {/* Bookmark content */}
           {isEditing ? (
-            <div className="flex-1 flex gap-2" onClick={(e) => e.stopPropagation()}>
-              <input
-                type="text"
-                value={editingBookmark.title}
-                onChange={(e) => setEditingBookmark({ ...editingBookmark, title: e.target.value })}
-                className="flex-1 px-2 py-1 border rounded text-sm"
-                autoFocus
-              />
-              <input
-                type="number"
-                value={editingBookmark.pageNumber}
-                onChange={(e) => setEditingBookmark({ ...editingBookmark, pageNumber: parseInt(e.target.value) || 1 })}
-                min={1}
-                max={totalPages}
-                className="w-16 px-2 py-1 border rounded text-sm"
-              />
-              <Button size="sm" onClick={() => handleUpdateBookmark(editingBookmark)}>✓</Button>
-              <Button size="sm" variant="ghost" onClick={() => setEditingBookmark(null)}>✕</Button>
+            <div className="flex-1 flex flex-col gap-2 p-2 bg-gray-50 rounded border border-blue-200" onClick={(e) => e.stopPropagation()}>
+              <div className="flex gap-2">
+                <div className="flex-1">
+                  <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">{tTools('bookmark.title') || 'Title'}</label>
+                  <input
+                    type="text"
+                    value={editingBookmark.title}
+                    onChange={(e) => setEditingBookmark({ ...editingBookmark, title: e.target.value })}
+                    className="w-full px-2 py-1 border rounded text-sm"
+                    placeholder={tTools('bookmark.title') || 'Title'}
+                    autoFocus
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">{tTools('bookmark.page') || 'Page'}</label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={editingBookmark.pageNumber}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (/^\d*$/.test(val)) {
+                          setEditingBookmark({ 
+                            ...editingBookmark, 
+                            pageNumber: val === '' ? '' : Math.min(totalPages, parseInt(val)) 
+                          } as any);
+                        }
+                      }}
+                      className="w-14 px-2 py-1 border rounded text-sm h-8"
+                      placeholder="1"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setEditingBookmark({ ...editingBookmark, pageNumber: currentPage })}
+                      className="p-1 text-blue-500 hover:text-blue-700 bg-white border rounded h-8 w-8 flex items-center justify-center transition-colors"
+                      title={tTools('bookmark.setToCurrentPage') || 'Set to current page'}
+                    >
+                      📍
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="flex-shrink-0">
+                  <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">{tTools('bookmark.color') || 'Color'}</label>
+                  <input
+                    type="color"
+                    value={editingBookmark.color || '#000000'}
+                    onChange={(e) => setEditingBookmark({ ...editingBookmark, color: e.target.value })}
+                    className="w-10 h-8 p-0 border rounded cursor-pointer"
+                    title={tTools('bookmark.color') || 'Color'}
+                  />
+                </div>
+                <div className="flex-1">
+                  <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">{tTools('bookmark.style') || 'Style'}</label>
+                  <select
+                    value={editingBookmark.style || ''}
+                    onChange={(e) => setEditingBookmark({ ...editingBookmark, style: e.target.value as any || undefined })}
+                    className="w-full px-2 py-1 border rounded text-sm h-8"
+                  >
+                    <option value="">{tTools('bookmark.normal') || 'Normal'}</option>
+                    <option value="bold">{tTools('bookmark.bold') || 'Bold'}</option>
+                    <option value="italic">{tTools('bookmark.italic') || 'Italic'}</option>
+                    <option value="bold-italic">{tTools('bookmark.boldItalic') || 'Bold & Italic'}</option>
+                  </select>
+                </div>
+                <div className="flex gap-1 self-end mb-0.5">
+                  <Button size="sm" onClick={() => handleUpdateBookmark(editingBookmark)} title={t('buttons.save') || 'Save'}>✓</Button>
+                  <Button size="sm" variant="ghost" onClick={() => setEditingBookmark(null)} title={t('buttons.cancel') || 'Cancel'}>✕</Button>
+                </div>
+              </div>
             </div>
           ) : (
             <>
-              <span className="flex-1 text-sm truncate">{bookmark.title}</span>
+              <span 
+                className={`flex-1 text-sm truncate ${
+                  bookmark.style === 'bold' ? 'font-bold' : 
+                  bookmark.style === 'italic' ? 'italic' : 
+                  bookmark.style === 'bold-italic' ? 'font-bold italic' : ''
+                }`}
+                style={{ color: bookmark.color }}
+              >
+                {bookmark.title}
+              </span>
               <span className="text-xs text-gray-500">p.{bookmark.pageNumber}</span>
 
               {/* Actions */}
@@ -459,8 +793,8 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
       {file && pdfDoc && (
         <div className="grid lg:grid-cols-2 gap-6">
           {/* PDF Preview Panel */}
-          <Card variant="outlined" size="lg">
-            <div className="flex items-center justify-between mb-4">
+          <Card variant="outlined" size="lg" className="min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h3 className="font-medium">{tTools('bookmark.pdfPreview') || 'PDF Preview'}</h3>
               <Button variant="ghost" size="sm" onClick={handleClearFile}>
                 {t('buttons.close') || 'Close'}
@@ -492,28 +826,76 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
 
             {/* Canvas */}
             <div className="flex justify-center bg-gray-100 rounded p-4 overflow-auto max-h-[600px]">
-              <canvas ref={canvasRef} className="shadow-lg" />
+              <canvas ref={canvasRef} className="shadow-lg max-w-full h-auto" />
             </div>
           </Card>
 
           {/* Bookmark Editor Panel */}
-          <Card variant="outlined" size="lg">
-            <div className="flex items-center justify-between mb-4">
+          <Card variant="outlined" size="lg" className="min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h3 className="font-medium">{tTools('bookmark.bookmarksTitle') || 'Bookmarks'}</h3>
-              <Button variant="primary" size="sm" onClick={handleAddBookmark}>
-                + {tTools('bookmark.addBookmark') || 'Add Bookmark'}
-              </Button>
+              <div className="flex flex-wrap justify-end gap-1">
+                {checkedCount > 0 && (
+                  <Button variant="secondary" size="sm" onClick={handleMoveToRoot} disabled={isProcessing}>
+                    {isZh ? '将选中书签移至顶层' : 'Move selected to top level'}
+                  </Button>
+                )}
+                {checkedCount > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleRemoveSelectedBookmarks}
+                    disabled={isProcessing}
+                    className="text-red-600 hover:text-red-700"
+                  >
+                    {tTools('bookmark.removeSelected', { count: checkedCount }) || `Remove selected (${checkedCount})`}
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={handleRemoveAllBookmarks}
+                  disabled={bookmarks.length === 0 || isProcessing}
+                  className="text-red-600 hover:text-red-700"
+                >
+                  {tTools('bookmark.removeAll') || 'Remove all'}
+                </Button>
+                <Button 
+                  variant="secondary" 
+                  size="sm" 
+                  onClick={handleExtractBookmarks}
+                  title={tTools('bookmark.extractExisting') || 'Extract Existing Bookmarks'}
+                >
+                  📥 {tTools('bookmark.extractExisting') || 'Extract'}
+                </Button>
+                <Button 
+                  variant="secondary" 
+                  size="sm" 
+                  onClick={handleSortBookmarks}
+                  title={tTools('bookmark.sortByPage') || 'Sort by page number'}
+                  disabled={bookmarks.length === 0}
+                >
+                  ↑↓ {tTools('bookmark.sort') || 'Sort'}
+                </Button>
+                <Button variant="primary" size="sm" onClick={handleAddBookmark}>
+                  + {tTools('bookmark.addBookmark') || 'Add Bookmark'}
+                </Button>
+              </div>
             </div>
 
             {isExtractingBookmarks && (
-              <p className="text-sm text-gray-500 mb-4">Extracting existing bookmarks...</p>
+              <p className="text-sm text-gray-500 mb-4">{tTools('bookmark.extracting') || 'Extracting existing bookmarks...'}</p>
             )}
 
             {/* Bookmark list */}
             <div className="border rounded max-h-[500px] overflow-y-auto">
               {bookmarks.length === 0 ? (
                 <div className="p-8 text-center text-gray-500">
-                  <p>{tTools('bookmark.noBookmarks') || 'No bookmarks yet. Click "Add Bookmark" to create one.'}</p>
+                  <p>
+                    {bookmarksCleared
+                      ? (tTools('bookmark.removedAllHint') || 'All bookmarks removed. Save to download a PDF with no bookmarks.')
+                      : (tTools('bookmark.noBookmarks') || 'No bookmarks yet. Click "Add Bookmark" to create one.')}
+                  </p>
                 </div>
               ) : (
                 <div className="p-2 space-y-1">
@@ -522,10 +904,36 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
               )}
             </div>
 
+            {bookmarks.length > 0 && (
+              <div
+                className="mt-2 rounded border border-dashed p-3 text-center text-sm text-gray-500"
+                onDragOver={(e) => { if (dragSourceRef.current) { e.preventDefault(); dropTargetRef.current = null; setDragOverNodeId(null); setDropPosition(null); } }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragSourceRef.current) {
+                    const moving = new Set(draggedIdsRef.current);
+                    setBookmarks(prev => moveBookmarkNodes(prev, moving, null));
+                    setResult(null);
+                  }
+                  handleDragEnd();
+                }}
+              >
+                {isZh ? '拖到此处移至顶层末尾' : 'Drop here to move to the end of the top level'}
+              </div>
+            )}
+
             {/* Hint */}
-            <p className="text-xs text-gray-500 mt-2">
-              {tTools('bookmark.hint') || 'Click a bookmark to preview its page. Use +/✎/× to add child, edit, or delete.'}
-            </p>
+            <div className="mt-2 space-y-1">
+              <p className="text-xs text-gray-500">
+                {tTools('bookmark.hint') || 'Click a bookmark to preview its page. Use +/✎/× to add child, edit, or delete.'}
+              </p>
+              <p className="text-xs text-gray-500">
+                {isZh ? 'Shift+点击选择范围，Ctrl/Cmd+点击切换选择；拖动选中书签可批量整理，子书签会一同移动。' : 'Shift+click selects a range; Ctrl/Cmd+click toggles selection. Drag selected bookmarks together, including their children.'}
+              </p>
+              <p className="text-xs text-blue-500 font-medium">
+                {tTools('bookmark.dragHint') || 'Drag and drop to reorder bookmarks.'}
+              </p>
+            </div>
           </Card>
         </div>
       )}
@@ -539,7 +947,7 @@ export function BookmarkTool({ className = '' }: BookmarkToolProps) {
         />
       )}
 
-      {file && bookmarks.length > 0 && (
+      {file && (bookmarks.length > 0 || bookmarksCleared) && (
         <div className="flex flex-wrap items-center gap-4">
           <Button
             variant="primary"
